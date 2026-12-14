@@ -16,4 +16,4 @@ With parameters (for example a dry run that changes nothing):
 
 Windows 10/11 with winget. Re-running is safe: finished steps are skipped.
 
-SHA-256 of Install-AIOrch.ps1: `cd5ad260afb15f2ef5fd01d6d23a58741866ceb6ddb5ab16b4ddae960b31247e`
+SHA-256 of Install-AIOrch.ps1: `78426f5626705d75a027cdee2a8bad0a7584589f9ceb1ac94dab1f3875db06c8`

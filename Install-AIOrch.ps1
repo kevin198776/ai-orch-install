@@ -30,6 +30,9 @@ param(
     [string]$ProjectRegistryPath = "",
     [string]$LoginServer = "https://hs.wealthwaifu.org",
     [int[]]$ServePorts = @(8791, 8792),
+    [string]$CielSpaceClient = "",
+    [ValidateSet("ask", "yes", "no")]
+    [string]$BootStart = "ask",
     [switch]$SkipCiel,
     [switch]$DryRun,
     [switch]$Json
@@ -72,6 +75,27 @@ if ($LoginServer -and $LoginServer -notmatch '^https://[A-Za-z0-9.-]+(:[0-9]+)?/
 }
 
 $script:Results = New-Object System.Collections.Generic.List[object]
+
+# The VPN client program every step below runs. Same switch as scripts/VpnClient.ps1 and
+# ai_orchestrator/vpn_client.py: "vpn_client": "cielspace" in Ciel's console-settings.json selects the self-built
+# CielSpace client when it is installed; anything else is the official Tailscale client ("tailscale" on PATH),
+# the only one this installer installs. Kept inline: this script also runs before the repository is cloned.
+function Get-VpnClient {
+    $own = $CielSpaceClient
+    if ([string]::IsNullOrWhiteSpace($own)) { $own = Join-Path $env:ProgramFiles "CielSpace\cielspace.exe" }
+    $settings = Join-Path $InstallRoot "state\ciel-chat\console-settings.json"
+    try {
+        if ((Test-Path -LiteralPath $own -PathType Leaf) -and (Test-Path -LiteralPath $settings -PathType Leaf)) {
+            $raw = (Get-Content -LiteralPath $settings -Raw -Encoding UTF8 | ConvertFrom-Json)
+            # "-is [string]": a boolean true on the left of -ceq would compare equal to any non-empty text
+            if ($null -ne $raw -and $raw.PSObject.Properties["vpn_client"] -and $raw.vpn_client -is [string] -and $raw.vpn_client -ceq "cielspace") { return $own }
+        }
+    } catch { }
+    return "tailscale"
+}
+$VpnClient = Get-VpnClient
+$VpnName = "tailscale"
+if ($VpnClient -ne "tailscale") { $VpnName = "cielspace" }
 
 function Update-SessionPath {
     $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -184,8 +208,8 @@ function Get-NativeText {
 }
 
 function Get-TailscaleState {
-    if (-not (Test-Command "tailscale")) { return $null }
-    $raw = Get-NativeText "tailscale" @("status", "--json")
+    if (-not (Test-Command $VpnClient)) { return $null }
+    $raw = Get-NativeText $VpnClient @("status", "--json")
     if (-not $raw) { return $null }
     try { return ($raw | ConvertFrom-Json) } catch { return $null }
 }
@@ -205,8 +229,8 @@ function Test-GitRepo([string]$Path) {
 }
 
 function Test-ServePort([int]$Port) {
-    if (-not (Test-Command "tailscale")) { return $false }
-    $raw = Get-NativeText "tailscale" @("serve", "status", "--json")
+    if (-not (Test-Command $VpnClient)) { return $false }
+    $raw = Get-NativeText $VpnClient @("serve", "status", "--json")
     if (-not $raw) { return $false }
     try { $serve = ($raw | ConvertFrom-Json) } catch { return $false }
     if ($null -eq $serve -or -not $serve.PSObject.Properties["TCP"] -or $null -eq $serve.TCP) { return $false }
@@ -260,9 +284,10 @@ Update-SessionPath
 # 1. Tools ------------------------------------------------------------------------------------------
 $packages = @(
     @{ Name = "git"; Id = "Git.Git" },
-    @{ Name = "gh"; Id = "GitHub.cli" },
-    @{ Name = "tailscale"; Id = "Tailscale.Tailscale" }
+    @{ Name = "gh"; Id = "GitHub.cli" }
 )
+# A computer that already runs the self-built CielSpace client does not get the official client again.
+if ($VpnClient -eq "tailscale") { $packages += @{ Name = "tailscale"; Id = "Tailscale.Tailscale" } }
 # Each of these installers asks for administrator approval, and the GitHub CLI prompt opened behind
 # the other windows on a fresh Windows 11. When two or more are missing they are installed together in one
 # elevated window, so the owner approves once. Declining it, or any failure there, falls back to the
@@ -343,14 +368,12 @@ Invoke-Step -Name "gh-login" -Plan "gh auth login --web --hostname github.com --
     }
 
 # 3. Code -------------------------------------------------------------------------------------------
-# A full checkout is about 1.7 GB, nearly all of it PNG files a running Ciel never opens (2026-11-15 VM: the
-# clone alone downloaded more than 1 GB). The repository lists what a new computer needs in
-# scripts/new-host-sparse-checkout.txt; only that is checked out. Later updates keep the same selection.
-$SparseSpec = "scripts/new-host-sparse-checkout.txt"
+# Ciel's art lives in its own project, CielPet (Kevin #1166), so the program checkout is small. The clone
+# still skips blobs of older commits (--filter=blob:none): git history from before the split holds the old art.
 function Test-CodeCheckedOut {
     return ((Test-GitRepo $InstallRoot) -and (Test-Path -LiteralPath (Join-Path $InstallRoot "orchestrator.py")))
 }
-Invoke-Step -Name "clone" -Plan ("gh repo clone {0} {1} -- --filter=blob:none --no-checkout; sparse checkout from {2}" -f $Repository, $InstallRoot, $SparseSpec) `
+Invoke-Step -Name "clone" -Plan ("gh repo clone {0} {1} -- --filter=blob:none --no-checkout; checkout main" -f $Repository, $InstallRoot) `
     -IsDone { Test-CodeCheckedOut } `
     -Action {
         if (-not (Test-GitRepo $InstallRoot)) {
@@ -360,13 +383,6 @@ Invoke-Step -Name "clone" -Plan ("gh repo clone {0} {1} -- --filter=blob:none --
             Invoke-Native "gh" @("repo", "clone", $Repository, $InstallRoot, "--", "--filter=blob:none", "--no-checkout")
         }
         # A clone that stopped before its checkout (network loss) continues here on the next run.
-        $spec = Get-NativeText "git" @("-C", $InstallRoot, "show", ("HEAD:" + $SparseSpec))
-        if ($spec) {
-            Invoke-Native "git" @("-C", $InstallRoot, "sparse-checkout", "init", "--no-cone")
-            $specFile = Join-Path $InstallRoot ".git\info\sparse-checkout"
-            $specText = ($spec -replace "`r`n", "`n").TrimEnd() + "`n"
-            [System.IO.File]::WriteAllText($specFile, $specText, (New-Object System.Text.UTF8Encoding($false)))
-        }
         Invoke-Native "git" @("-C", $InstallRoot, "checkout", "main")
     }
 Invoke-Step -Name "venv" -Plan "py -3.14 -m venv .venv; pip install -e .[desktop]" `
@@ -382,10 +398,10 @@ Invoke-Step -Name "venv" -Plan "py -3.14 -m venv .venv; pip install -e .[desktop
     }
 
 # 4. Tailnet (never re-run "up" on a connected host) -------------------------------------------------
-$loginPlan = "tailscale up (official login server)"
+$loginPlan = "$VpnName up (official login server)"
 $approvePlan = "; approve the device in the browser"
 if ($LoginServer) {
-    $loginPlan = "tailscale up --login-server $LoginServer"
+    $loginPlan = "$VpnName up --login-server $LoginServer"
     $approvePlan = "; approve the device from a host already on that network"
 }
 if (-not $DryRun -and -not (Test-TailscaleConnected)) { [void](Close-TailscaleWelcome) }
@@ -393,7 +409,7 @@ Invoke-Step -Name "tailnet" -Plan ($loginPlan + $approvePlan) `
     -IsDone {
         if (-not (Test-TailscaleConnected)) { return $false }
         if ($LoginServer) {
-            $prefs = Get-NativeText "tailscale" @("debug", "prefs")
+            $prefs = Get-NativeText $VpnClient @("debug", "prefs")
             $current = ""
             try { $current = ($prefs | ConvertFrom-Json).ControlURL } catch { $current = "" }
             if ($current -and ($current.TrimEnd("/") -ne $LoginServer.TrimEnd("/"))) {
@@ -404,10 +420,10 @@ Invoke-Step -Name "tailnet" -Plan ($loginPlan + $approvePlan) `
     } `
     -Action {
         if ($LoginServer) {
-            $exit = Invoke-TailscaleJoin "tailscale" @("up", "--login-server", $LoginServer)
-            if ($null -ne $exit -and $exit -ne 0) { throw ("tailscale up failed (exit {0})" -f $exit) }
+            $exit = Invoke-TailscaleJoin $VpnClient @("up", "--login-server", $LoginServer)
+            if ($null -ne $exit -and $exit -ne 0) { throw ("$VpnName up failed (exit {0})" -f $exit) }
         } else {
-            Invoke-Native "tailscale" @("up")
+            Invoke-Native $VpnClient @("up")
         }
     }
 
@@ -445,14 +461,20 @@ Invoke-Step -Name "machine-bootstrap" -Plan "scripts\Initialize-AIMachine.ps1 -P
 if (-not $SkipCiel) {
     foreach ($port in $ServePorts) {
         $servePort = $port
-        Invoke-Step -Name ("serve-" + $servePort) -Plan ("tailscale serve --bg --{1}={0} http://127.0.0.1:{0} (tailnet only)" -f $servePort, $ServeKind) `
+        Invoke-Step -Name ("serve-" + $servePort) -Plan ("{2} serve --bg --{1}={0} http://127.0.0.1:{0} (tailnet only)" -f $servePort, $ServeKind, $VpnName) `
             -IsDone { Test-ServePort $servePort } `
-            -Action { Invoke-Native "tailscale" @("serve", "--bg", ("--{1}={0}" -f $servePort, $ServeKind), ("http://127.0.0.1:{0}" -f $servePort)) }
+            -Action { Invoke-Native $VpnClient @("serve", "--bg", ("--{1}={0}" -f $servePort, $ServeKind), ("http://127.0.0.1:{0}" -f $servePort)) }
     }
     Invoke-Step -Name "ciel-startup" -Plan "scripts\Set-AIWorkPetStartup.ps1 -Action Enable" `
         -IsDone {
             $startup = [Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)
-            return (Test-Path -LiteralPath (Join-Path $startup ([string][char]0x590F + [char]0x723E + ".lnk")))
+            if (-not (Test-Path -LiteralPath (Join-Path $startup ([string][char]0x590F + [char]0x723E + ".lnk")))) { return $false }
+            # 'outdated' is our shortcut with the icon from before #1166: Enable rewrites it. Any other occupant of the
+            # path (conflict) is left alone, as before; without the script (dry run) an existing shortcut counts as done.
+            $startupScript = Join-Path $InstallRoot "scripts\Set-AIWorkPetStartup.ps1"
+            if (-not (Test-Path -LiteralPath $startupScript)) { return $true }
+            try { $state = & $startupScript -Action Status } catch { return $true }
+            return ($state.Status -ne 'outdated')
         } `
         -Action {
             & (Get-PsExe) -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallRoot "scripts\Set-AIWorkPetStartup.ps1") -Action Enable
@@ -468,6 +490,52 @@ if (-not $SkipCiel) {
             & (Get-PsExe) -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallRoot "scripts\Set-AIWorkPetWatchdog.ps1") -Action Enable
             if ($LASTEXITCODE -ne 0) { throw "Set-AIWorkPetWatchdog.ps1 failed (exit $LASTEXITCODE)" }
         }
+    # Kevin 2026-12-10 (#860): Ciel can also start at boot, before anyone logs on (scheduled task
+    # Show_CielBootStart), so the computer is reachable again after an unattended restart. The owner is asked and
+    # nothing is assumed: registering that task needs one administrator approval, the Ciel it starts has no desktop
+    # until the logon, and on some computers that task runs with administrator rights (docs\MAYOR.md).
+    # "-BootStart yes" or "no" answers in advance. With -Json, or where nobody can answer, "ask" means no.
+    $bootPlan = "ask the owner: start Ciel at boot without a Windows logon (scripts\Set-AIWorkPetBootStart.ps1 -Action Enable -TailscaleUnattended, one administrator approval)"
+    $bootTask = { $null -ne (Get-ScheduledTask -TaskName "Show_CielBootStart" -TaskPath "\" -ErrorAction SilentlyContinue) }
+    if (& $bootTask) {
+        $script:Results.Add([pscustomobject]@{ step = "ciel-boot-start"; status = "already-done"; plan = $bootPlan })
+        if (-not $Json) { Write-Host "[skip] ciel-boot-start: already done" }
+    } elseif ($DryRun) {
+        $script:Results.Add([pscustomobject]@{ step = "ciel-boot-start"; status = "planned"; plan = $bootPlan })
+        if (-not $Json) { Write-Host ("[plan] ciel-boot-start: {0}" -f $bootPlan) }
+    } else {
+        $bootWanted = ($BootStart -eq "yes")
+        if ($BootStart -eq "ask" -and -not $Json -and [Environment]::UserInteractive) {
+            Write-Host ""
+            Write-Host "Start Ciel at boot, before anyone logs on to Windows?"
+            Write-Host "  yes: after an unattended restart this computer can be reached again without a logon."
+            Write-Host "       Needs one administrator approval now. Until you log on, Ciel runs without a desktop,"
+            Write-Host "       and on some computers with administrator rights (see docs\MAYOR.md)."
+            Write-Host "  no:  Ciel starts when you log on. This can be turned on later."
+            $bootAnswer = ""
+            try { $bootAnswer = [string](Read-Host "Start Ciel without a logon [y/N]") } catch { $bootAnswer = "" }
+            $bootWanted = ($bootAnswer.Trim() -match '^(y|yes)$')
+        }
+        if (-not $bootWanted) {
+            $script:Results.Add([pscustomobject]@{ step = "ciel-boot-start"; status = "skipped"; plan = $bootPlan })
+            if (-not $Json) { Write-Host "[skip] ciel-boot-start: not wanted (later: powershell -ExecutionPolicy Bypass -File scripts\Set-AIWorkPetBootStart.ps1 -Action Enable -TailscaleUnattended, from an elevated PowerShell)" }
+        } else {
+            if (-not $Json) { Write-Host "[run ] ciel-boot-start: one administrator approval for the task Show_CielBootStart" }
+            $bootScript = Join-Path $InstallRoot "scripts\Set-AIWorkPetBootStart.ps1"
+            try {
+                Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -WindowStyle Hidden `
+                    -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $bootScript), "-Action", "Enable", "-TailscaleUnattended")
+            } catch { }
+            # The approval can be declined and the elevated window shows nothing: only the task itself counts.
+            if (& $bootTask) {
+                $script:Results.Add([pscustomobject]@{ step = "ciel-boot-start"; status = "done"; plan = $bootPlan })
+                if (-not $Json) { Write-Host "       Restart this computer once and wait three minutes before the logon to see it work. If the task cannot sign in, store the Windows sign-in for Show_CielBootStart in Task Scheduler yourself." }
+            } else {
+                $script:Results.Add([pscustomobject]@{ step = "ciel-boot-start"; status = "not-enabled"; plan = $bootPlan })
+                if (-not $Json) { Write-Host "[warn] ciel-boot-start: the task was not registered (approval not given, or it failed). Nothing else changed; Ciel starts at logon as before." }
+            }
+        }
+    }
     Invoke-Step -Name "ciel-launch" -Plan "wscript scripts\Show-AIWorkPet.vbs" `
         -IsDone {
             $code = Get-HttpStatus "http://127.0.0.1:$($ServePorts[0])/"
